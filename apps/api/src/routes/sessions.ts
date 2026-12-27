@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AppConfig } from '../config.js';
 import type { SessionRow, WebhookEventRow } from '../db.js';
 import type { SseHub } from '../sse.js';
+import { safeParseJsonObject } from '../utils.js';
 
 export interface EventSummary {
   id: string;
@@ -151,18 +152,6 @@ function formatSessionResponse(row: SessionRow, publicBaseUrl: string) {
   };
 }
 
-function safeParseJsonObject(raw: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Ignore malformed stored JSON and fall back to empty object
-  }
-  return {};
-}
-
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
@@ -200,13 +189,11 @@ export async function registerSessionRoutes(
       )
       .run(id, secretKey, signatureHeader, signatureAlgo);
 
-    return reply.code(201).send({
-      id,
-      webhookUrl: `${ctx.config.publicBaseUrl}/in/${id}`,
-      hasSecretKey: secretKey !== null,
-      signatureHeader,
-      signatureAlgo,
-    });
+    const created = ctx.db
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(id) as SessionRow;
+
+    return reply.code(201).send(formatSessionResponse(created, ctx.config.publicBaseUrl));
   });
 
   app.get<{ Params: { sessionId: string } }>('/api/sessions/:sessionId', async (req, reply) => {

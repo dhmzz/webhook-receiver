@@ -70,6 +70,29 @@ describe('M2 — Auto-purge worker', () => {
     expect(logMsg).toMatch(/^\[PURGE\] deletedEvents=3 deletedSessions=1 durationMs=\d+/);
   });
 
+  it('counts cascaded events deleted when an inactive session is purged even if events are newer than retentionHours', () => {
+    insertSession('sess_stale_parent', '-200 hours');
+    insertEvent('evt_fresh_in_stale', 'sess_stale_parent', '-1 hours');
+    insertEvent('evt_old_in_stale', 'sess_stale_parent', '-30 hours');
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = runPurgeCycle(db, {
+      retentionHours: 24,
+      inactiveSessionHours: 168,
+    });
+
+    expect(result.deletedSessions).toBe(1);
+    expect(result.deletedEvents).toBe(2);
+    expect(result.deletedBySession).toEqual({ sess_stale_parent: 2 });
+
+    const remainingEvents = db.prepare('SELECT id FROM webhook_events').all();
+    expect(remainingEvents).toEqual([]);
+
+    const logMsg = String(logSpy.mock.calls[0]?.[0] ?? '');
+    expect(logMsg).toMatch(/^\[PURGE\] deletedEvents=2 deletedSessions=1 durationMs=\d+/);
+  });
+
   it('skips WAL checkpoint when nothing is deleted', () => {
     insertSession('sess_fresh', '-1 hours');
     insertEvent('evt_fresh', 'sess_fresh', '-1 hours');

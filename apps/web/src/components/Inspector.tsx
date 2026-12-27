@@ -25,6 +25,7 @@ interface InspectorProps {
   onTabChange: (tab: InspectorTab) => void;
   previousEvent: EventDetail | null;
   hasPreviousEvent: boolean;
+  diffDisabledByFilter?: boolean;
   loadingPrevious: boolean;
   previousError: string | null;
   onCopyCurlFailed: (msg: string) => void;
@@ -48,6 +49,7 @@ export function Inspector({
   onTabChange,
   previousEvent,
   hasPreviousEvent,
+  diffDisabledByFilter = false,
   loadingPrevious,
   previousError,
   onCopyCurlFailed,
@@ -341,6 +343,7 @@ export function Inspector({
             currentEvent={event}
             previousEvent={previousEvent}
             hasPreviousEvent={hasPreviousEvent}
+            diffDisabledByFilter={diffDisabledByFilter}
             loadingPrevious={loadingPrevious}
             error={previousError}
           />

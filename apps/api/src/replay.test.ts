@@ -457,4 +457,30 @@ describe('M4 — Replay route & SSRF enforcement', () => {
     expect(res.statusCode).toBe(502);
     expect(typeof res.json().error).toBe('string');
   });
+
+  it('flags truncated true when upstream closes response prematurely', async () => {
+    const abortingTarget = await startMockServer((_req, _body, res) => {
+      res.writeHead(200, {
+        'content-type': 'text/plain',
+        'content-length': '1024',
+      });
+      res.write('partial');
+      setTimeout(() => {
+        res.socket?.destroy();
+      }, 20);
+    });
+    servers.push(abortingTarget);
+
+    const eventId = seedEvent(db);
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/events/${eventId}/replay`,
+      payload: { targetUrl: `${abortingTarget.url}/abort` },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const json = res.json();
+    expect(json.bodySnippet).toBe('partial');
+    expect(json.truncated).toBe(true);
+  });
 });

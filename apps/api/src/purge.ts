@@ -22,25 +22,28 @@ export function runPurgeCycle(
         `SELECT session_id, COUNT(*) AS count
          FROM webhook_events
          WHERE created_at < datetime('now', ?)
+            OR session_id IN (SELECT id FROM sessions WHERE last_active_at < datetime('now', ?))
          GROUP BY session_id`,
       )
-      .all(retentionModifier) as Array<{ session_id: string; count: number }>;
+      .all(retentionModifier, inactiveModifier) as Array<{ session_id: string; count: number }>;
 
     const deletedBySession: Record<string, number> = {};
+    let deletedEvents = 0;
     for (const row of grouped) {
       deletedBySession[row.session_id] = row.count;
+      deletedEvents += row.count;
     }
 
-    const eventDeleteInfo = db
-      .prepare(`DELETE FROM webhook_events WHERE created_at < datetime('now', ?)`)
-      .run(retentionModifier);
+    db.prepare(`DELETE FROM webhook_events WHERE created_at < datetime('now', ?)`).run(
+      retentionModifier,
+    );
 
     const sessionDeleteInfo = db
       .prepare(`DELETE FROM sessions WHERE last_active_at < datetime('now', ?)`)
       .run(inactiveModifier);
 
     return {
-      deletedEvents: eventDeleteInfo.changes,
+      deletedEvents,
       deletedSessions: sessionDeleteInfo.changes,
       deletedBySession,
     };

@@ -13,6 +13,7 @@ import {
   validateReplayTarget,
   type DnsLookupFn,
 } from '../ssrf.js';
+import { safeParseJsonObject } from '../utils.js';
 
 export const MAX_REPLAY_SNIPPET_BYTES = 64 * 1024;
 
@@ -56,18 +57,6 @@ class ReplayTimeoutError extends Error {
   }
 }
 
-function parseHeadersJson(headersJson: string): Record<string, string | string[] | undefined> {
-  try {
-    const parsed = JSON.parse(headersJson);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, string | string[] | undefined>;
-    }
-  } catch {
-    // ignore malformed stored headers JSON
-  }
-  return {};
-}
-
 function extractConnectionTokens(headers: Record<string, string | string[] | undefined>): Set<string> {
   const tokens = new Set<string>();
   for (const [key, value] of Object.entries(headers)) {
@@ -94,7 +83,10 @@ function buildOutgoingHeaders(
   forwardHeaders: boolean,
   bodyBuffer: Buffer | null,
 ): http.OutgoingHttpHeaders {
-  const rawHeaders = parseHeadersJson(row.headers_json);
+  const rawHeaders = safeParseJsonObject(row.headers_json) as Record<
+    string,
+    string | string[] | undefined
+  >;
   const dynamicHopByHop = extractConnectionTokens(rawHeaders);
   const outgoing: http.OutgoingHttpHeaders = {};
 
@@ -205,8 +197,11 @@ function executeReplayRequest(
       ...(isHttps && !net.isIP(hostname) ? { servername: hostname } : {}),
     };
 
+    let activeRes: http.IncomingMessage | null = null;
+    const chunks: Buffer[] = [];
+
     const req = transport.request(reqOptions, (res) => {
-      const chunks: Buffer[] = [];
+      activeRes = res;
       let totalRead = 0;
 
       res.on('data', (chunk: Buffer) => {
@@ -233,11 +228,15 @@ function executeReplayRequest(
       });
 
       res.on('close', () => {
-        finish(res, chunks, false);
+        finish(res, chunks, !res.complete);
       });
 
       res.on('error', (err) => {
-        fail(err);
+        if (err instanceof ReplayTimeoutError) {
+          fail(err);
+        } else {
+          finish(res, chunks, true);
+        }
       });
     });
 
@@ -251,7 +250,11 @@ function executeReplayRequest(
     });
 
     req.on('error', (err) => {
-      fail(err);
+      if (activeRes && !(err instanceof ReplayTimeoutError)) {
+        finish(activeRes, chunks, true);
+      } else {
+        fail(err);
+      }
     });
 
     if (bodyBuffer && bodyBuffer.byteLength > 0) {

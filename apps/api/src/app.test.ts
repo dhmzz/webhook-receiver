@@ -91,15 +91,61 @@ describe('Full wired API integration', () => {
   });
 
   it('enforces optional rate limit on ingestion endpoints while leaving non-limited endpoints open', async () => {
-    const r1 = await ctx.app.inject({ method: 'POST', url: '/in/sess_rl', payload: '1' });
-    const r2 = await ctx.app.inject({ method: 'POST', url: '/in/sess_rl', payload: '2' });
-    const r3 = await ctx.app.inject({ method: 'POST', url: '/in/sess_rl', payload: '3' });
+    const r1 = await ctx.app.inject({
+      method: 'POST',
+      url: '/in/sess_rl',
+      headers: { 'x-forwarded-for': '203.0.113.1' },
+      payload: '1',
+    });
+    const r2 = await ctx.app.inject({
+      method: 'POST',
+      url: '/in/sess_rl',
+      headers: { 'x-forwarded-for': '203.0.113.2' },
+      payload: '2',
+    });
+    const r3 = await ctx.app.inject({
+      method: 'POST',
+      url: '/in/sess_rl',
+      headers: { 'x-forwarded-for': '203.0.113.3' },
+      payload: '3',
+    });
     expect(r1.statusCode).toBe(200);
     expect(r2.statusCode).toBe(200);
     expect(r3.statusCode).toBe(429);
 
+    const { eventId } = r1.json();
+    const detail = await ctx.app.inject({ method: 'GET', url: `/api/events/${eventId}` });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().sourceIp).not.toBe('203.0.113.1');
+
     const health = await ctx.app.inject({ method: 'GET', url: '/health' });
     expect(health.statusCode).toBe(200);
+    expect(health.json()).toEqual({
+      status: 'ok',
+      retentionHours: 1,
+      purgeWorker: 'active',
+    });
+  });
+
+  it('closes active SSE streams in preClose so app.close() does not stall', async () => {
+    const streamPromise = ctx.app.inject({
+      method: 'GET',
+      url: '/api/sessions/sess_graceful/stream',
+      payloadAsStream: true,
+    });
+
+    await new Promise<void>((resolve) => {
+      const wait = () =>
+        ctx.sseHub.clientCount('sess_graceful') === 1 ? resolve() : setTimeout(wait, 5);
+      wait();
+    });
+
+    await ctx.app.close();
+    const res = await streamPromise;
+    expect(res.statusCode).toBe(200);
+    expect(ctx.sseHub.clientCount('sess_graceful')).toBe(0);
+
+    // Re-open nothing; afterEach calls app.close() which is safe, keep tmpDir clean.
   });
 
   it('broadcasts webhook.received and events.purged over SSE and respects corsOrigin allowlist', async () => {
@@ -155,5 +201,157 @@ describe('Full wired API integration', () => {
       payload: '{bad json',
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('HMAC verification & header redaction integration', () => {
+  let tmpDir: string;
+  let ctx: BuiltApp;
+
+  const rawBody = '{"event":"invoice.paid","amount":1999}';
+  const secret = 'whsec_test_secret_123';
+
+  beforeEach(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-hmac-'));
+    ctx = await buildApp({
+      config: {
+        sqlitePath: path.join(tmpDir, 'test.sqlite'),
+        nodeEnv: 'test',
+        corsOrigin: 'http://localhost:3000',
+        retentionHours: 1,
+        inactiveSessionHours: 24,
+        purgeIntervalMinutes: 60,
+        rateLimitMax: 0,
+      },
+      logger: false,
+    });
+  });
+
+  afterEach(async () => {
+    await ctx.app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function ingestAndReadDetail(
+    sessionId: string,
+    payload: string,
+    headers: Record<string, string | string[]> = {},
+  ) {
+    const ingestRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/in/${sessionId}`,
+      headers: { 'content-type': 'application/json', ...headers },
+      payload,
+    });
+    expect(ingestRes.statusCode).toBe(200);
+    const { eventId } = ingestRes.json();
+    const detailRes = await ctx.app.inject({ method: 'GET', url: `/api/events/${eventId}` });
+    expect(detailRes.statusCode).toBe(200);
+    return detailRes.json();
+  }
+
+  async function createSessionWithConfig(body: Record<string, unknown>): Promise<string> {
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { 'content-type': 'application/json' },
+      payload: JSON.stringify(body),
+    });
+    expect(res.statusCode).toBe(201);
+    const json = res.json();
+    expect(json).not.toHaveProperty('secretKey');
+    expect(json).not.toHaveProperty('secret_key');
+    return json.id as string;
+  }
+
+  it('redacts sensitive headers case-insensitively including arrays while preserving non-sensitive headers', async () => {
+    const detail = await ingestAndReadDetail('sess_redact', rawBody, {
+      Authorization: 'Bearer top-secret',
+      'X-API-Key': 'sk_live_123',
+      Cookie: 'sid=abc',
+      'Set-Cookie': ['a=1; HttpOnly', 'b=2; Secure'],
+      'Proxy-Authorization': 'Basic Zm9vOmJhcg==',
+      'X-Custom': 'visible',
+    });
+
+    expect(detail.headers.authorization).toBe('[REDACTED]');
+    expect(detail.headers['x-api-key']).toBe('[REDACTED]');
+    expect(detail.headers.cookie).toBe('[REDACTED]');
+    expect(detail.headers['set-cookie']).toEqual(['[REDACTED]', '[REDACTED]']);
+    expect(detail.headers['proxy-authorization']).toBe('[REDACTED]');
+    expect(detail.headers['content-type']).toBe('application/json');
+    expect(detail.headers['x-custom']).toBe('visible');
+  });
+
+  it('leaves signatureValid null when secretKey or signatureHeader is unconfigured', async () => {
+    const noSecretId = await createSessionWithConfig({
+      signatureHeader: 'x-sig',
+      signatureAlgo: 'sha256',
+    });
+    const noHeaderId = await createSessionWithConfig({
+      secretKey: secret,
+      signatureAlgo: 'sha256',
+    });
+    const emptySecretId = await createSessionWithConfig({
+      secretKey: '',
+      signatureHeader: 'x-sig',
+      signatureAlgo: 'sha256',
+    });
+
+    expect((await ingestAndReadDetail(noSecretId, rawBody, { 'x-sig': 'abc' })).signatureValid).toBeNull();
+    expect((await ingestAndReadDetail(noHeaderId, rawBody, { 'x-sig': 'abc' })).signatureValid).toBeNull();
+    expect((await ingestAndReadDetail(emptySecretId, rawBody, { 'x-sig': 'abc' })).signatureValid).toBeNull();
+  });
+
+  it('verifies sha256 hex/base64 digests with and without prefixes and rejects invalid/missing signatures', async () => {
+    const sessionId = await createSessionWithConfig({
+      secretKey: secret,
+      signatureHeader: 'X-Signature-256',
+      signatureAlgo: 'sha256',
+    });
+
+    const hex = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    const b64 = crypto.createHmac('sha256', secret).update(rawBody).digest('base64');
+    const sha1Hex = crypto.createHmac('sha1', secret).update(rawBody).digest('hex');
+
+    // Valid cases
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': hex })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'X-SIGNATURE-256': hex.toUpperCase() })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': `sha256=${hex}` })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': `SHA256=${hex}` })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': b64 })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': `sha256=${b64}` })).signatureValid).toBe(1);
+
+    // Invalid / missing cases
+    expect((await ingestAndReadDetail(sessionId, rawBody)).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': '' })).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': 'sha256=' })).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': `sha1=${sha1Hex}` })).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, 'tampered', { 'x-signature-256': `sha256=${hex}` })).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': 'short' })).signatureValid).toBe(0);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-signature-256': `${hex}ff` })).signatureValid).toBe(0);
+  });
+
+  it('verifies sha1 hex/base64 digests with and without prefixes over exact raw bytes', async () => {
+    const sessionId = await createSessionWithConfig({
+      secretKey: secret,
+      signatureHeader: 'x-hub-signature',
+      signatureAlgo: 'sha1',
+    });
+
+    const hex = crypto.createHmac('sha1', secret).update(rawBody).digest('hex');
+    const b64 = crypto.createHmac('sha1', secret).update(rawBody).digest('base64');
+
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-hub-signature': hex })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-hub-signature': `sha1=${hex}` })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-hub-signature': b64 })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, rawBody, { 'x-hub-signature': `sha1=${b64}` })).signatureValid).toBe(1);
+
+    // Exact whitespace sensitivity
+    const spaced = '{ "a": 1 }\n';
+    const compact = '{"a":1}';
+    const spacedSig = crypto.createHmac('sha1', secret).update(spaced).digest('hex');
+    expect((await ingestAndReadDetail(sessionId, spaced, { 'x-hub-signature': spacedSig })).signatureValid).toBe(1);
+    expect((await ingestAndReadDetail(sessionId, compact, { 'x-hub-signature': spacedSig })).signatureValid).toBe(0);
   });
 });

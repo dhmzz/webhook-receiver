@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import type { AppConfig } from '../config.js';
 import type { SessionRow } from '../db.js';
+import { extractPathname } from '../utils.js';
 
 export interface IngestContext {
   db: Database.Database;
@@ -13,11 +14,6 @@ export interface IngestContext {
     headers: FastifyRequest['headers'],
     rawBody: Buffer,
   ) => number | null;
-}
-
-function extractPathname(rawUrl: string): string {
-  const qIndex = rawUrl.indexOf('?');
-  return qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
 }
 
 function normalizeContentType(header: string | string[] | undefined): string | null {

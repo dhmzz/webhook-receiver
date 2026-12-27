@@ -11,6 +11,7 @@ import { registerIngestRoutes } from './routes/ingest.js';
 import { registerSessionRoutes, toEventSummary } from './routes/sessions.js';
 import { registerReplayRoutes } from './routes/replay.js';
 import type { DnsLookupFn } from './ssrf.js';
+import { extractPathname } from './utils.js';
 
 export interface BuildAppOptions {
   config?: Partial<AppConfig>;
@@ -27,8 +28,7 @@ export interface BuiltApp {
 }
 
 function isRateLimitedUrl(rawUrl: string): boolean {
-  const qIndex = rawUrl.indexOf('?');
-  const pathname = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
+  const pathname = extractPathname(rawUrl);
   return (
     pathname.startsWith('/in/') ||
     (pathname.startsWith('/api/events/') && pathname.endsWith('/replay'))
@@ -43,7 +43,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const app = Fastify({
     logger: options.logger ?? config.nodeEnv !== 'test',
     bodyLimit: config.maxBodyBytes,
-    trustProxy: true,
+    trustProxy: false,
   });
 
   await app.register(cors, {
@@ -83,7 +83,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     }
   });
 
-  app.get('/health', async () => ({ status: 'ok' }));
+  app.get('/health', async () => ({
+    status: 'ok',
+    retentionHours: config.retentionHours,
+    purgeWorker: 'active',
+  }));
 
   const selectEventForBroadcast = db.prepare(
     `SELECT id, session_id, method, path, query_json, headers_json,
@@ -124,9 +128,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     }
   });
 
-  app.addHook('onClose', async () => {
+  app.addHook('preClose', async () => {
     purgeWorker.stop();
     sseHub.closeAll();
+  });
+
+  app.addHook('onClose', async () => {
     db.close();
   });
 

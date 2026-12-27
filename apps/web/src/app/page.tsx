@@ -1,12 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   ApiError,
   clearSessionEvents,
   createSession,
   deleteEvent,
   getEvent,
+  getHealth,
   getSession,
   getStreamUrl,
   listEvents,
@@ -23,6 +24,8 @@ import { Topbar, type SseStatus } from '@/components/Topbar';
 
 const STORAGE_KEY = 'wh_session_id';
 const PAGE_LIMIT = 100;
+const DEFAULT_RETENTION_HOURS = 24;
+const DEFAULT_PURGE_WORKER_STATUS = 'active';
 
 function persistSessionId(id: string) {
   try {
@@ -35,14 +38,57 @@ function persistSessionId(id: string) {
   window.history.replaceState({}, '', url.toString());
 }
 
-function eventMatchesQuery(event: EventSummary, q: string): boolean {
-  const needle = q.trim().toLowerCase();
-  if (!needle) return true;
-  return (
-    event.method.toLowerCase().includes(needle) ||
-    event.path.toLowerCase().includes(needle) ||
-    (event.preview ?? '').toLowerCase().includes(needle)
-  );
+function useEventDetail(
+  eventId: string | null,
+  enabled: boolean,
+  cacheRef: MutableRefObject<Map<string, EventDetail>>,
+  errorFallback: string,
+) {
+  const [detail, setDetail] = useState<EventDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!enabled || !eventId) {
+      setDetail(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    const cached = cacheRef.current.get(eventId);
+    if (cached) {
+      setDetail(cached);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    getEvent(eventId)
+      .then((loaded) => {
+        cacheRef.current.set(loaded.id, loaded);
+        if (!cancelled) setDetail(loaded);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDetail(null);
+          setError(err instanceof Error ? err.message : errorFallback);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [eventId, enabled, cacheRef, errorFallback]);
+
+  return { detail, setDetail, loading, error };
 }
 
 export default function HomePage() {
@@ -53,18 +99,14 @@ export default function HomePage() {
   const [loadingList, setLoadingList] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
 
+  const [retentionHours, setRetentionHours] = useState(DEFAULT_RETENTION_HOURS);
+  const [purgeWorkerStatus, setPurgeWorkerStatus] = useState(DEFAULT_PURGE_WORKER_STATUS);
+
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  const isSearchActive = debouncedQuery.trim().length > 0;
 
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [selectedDetail, setSelectedDetail] = useState<EventDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
-
-  const [previousDetail, setPreviousDetail] = useState<EventDetail | null>(null);
-  const [loadingPrev, setLoadingPrev] = useState(false);
-  const [prevError, setPrevError] = useState<string | null>(null);
-
   const [activeTab, setActiveTab] = useState<InspectorTab>('body');
   const [sseStatus, setSseStatus] = useState<SseStatus>('offline');
   const [simulating, setSimulating] = useState(false);
@@ -75,6 +117,7 @@ export default function HomePage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const detailCacheRef = useRef<Map<string, EventDetail>>(new Map());
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
   const debouncedQueryRef = useRef('');
   debouncedQueryRef.current = debouncedQuery;
 
@@ -83,6 +126,27 @@ export default function HomePage() {
     window.setTimeout(() => {
       setNotice((curr) => (curr === message ? null : curr));
     }, 4000);
+  }, []);
+
+  // Fetch server health/retention config once on mount
+  useEffect(() => {
+    let cancelled = false;
+    getHealth()
+      .then((health) => {
+        if (cancelled) return;
+        if (typeof health.retentionHours === 'number' && Number.isFinite(health.retentionHours)) {
+          setRetentionHours(health.retentionHours);
+        }
+        if (typeof health.purgeWorker === 'string' && health.purgeWorker.trim().length > 0) {
+          setPurgeWorkerStatus(health.purgeWorker);
+        }
+      })
+      .catch(() => {
+        // Keep safe defaults (24h / active) when /health is unreachable.
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Debounce search filter
@@ -153,9 +217,9 @@ export default function HomePage() {
 
   // Load event list whenever session or debouncedQuery changes
   const fetchEvents = useCallback(
-    async (sessionId: string, q: string, offset = 0, append = false) => {
+    async (sessionId: string, q: string, offset = 0, append = false, silent = false) => {
       if (append) setLoadingMore(true);
-      else setLoadingList(true);
+      else if (!silent) setLoadingList(true);
 
       try {
         const res = await listEvents(sessionId, {
@@ -165,6 +229,13 @@ export default function HomePage() {
         });
         setTotalEvents(res.total);
         setHasMore(res.hasMore);
+        if (!append) {
+          seenEventIdsRef.current = new Set(res.items.map((e) => e.id));
+        } else {
+          for (const item of res.items) {
+            seenEventIdsRef.current.add(item.id);
+          }
+        }
         setEvents((prev) => {
           if (!append) return res.items;
           const seen = new Set(prev.map((e) => e.id));
@@ -181,7 +252,7 @@ export default function HomePage() {
           err instanceof Error ? `Failed to load events: ${err.message}` : 'Failed to load events.',
         );
       } finally {
-        setLoadingList(false);
+        if (!silent) setLoadingList(false);
         setLoadingMore(false);
       }
     },
@@ -215,18 +286,23 @@ export default function HomePage() {
       try {
         const incoming = JSON.parse(rawEvent.data) as EventSummary;
         if (!incoming?.id) return;
-        const activeFilter = debouncedQueryRef.current;
-        const matches = eventMatchesQuery(incoming, activeFilter);
+        const activeFilter = debouncedQueryRef.current.trim();
 
-        setEvents((prev) => {
-          if (prev.some((e) => e.id === incoming.id)) return prev;
-          if (!matches) return prev;
-          return [incoming, ...prev];
-        });
-        if (matches) {
-          setTotalEvents((t) => t + 1);
-          setSelectedEventId((curr) => curr ?? incoming.id);
+        // When a search filter is active, re-query the API instead of filtering
+        // solely against the 160-char preview snippet.
+        if (activeFilter.length > 0) {
+          void fetchEvents(session.id, activeFilter, 0, false, true);
+          return;
         }
+
+        if (seenEventIdsRef.current.has(incoming.id)) return;
+        seenEventIdsRef.current.add(incoming.id);
+
+        setEvents((prev) =>
+          prev.some((e) => e.id === incoming.id) ? prev : [incoming, ...prev],
+        );
+        setTotalEvents((t) => t + 1);
+        setSelectedEventId((curr) => curr ?? incoming.id);
       } catch {
         // Ignore malformed SSE payload.
       }
@@ -247,95 +323,32 @@ export default function HomePage() {
     };
   }, [session?.id, fetchEvents]);
 
-  // Determine immediately older event in the feed list for Diff vs Prev
+  // Only treat events[idx + 1] as the immediately older session event when unfiltered.
   const previousSummary = useMemo(() => {
-    if (!selectedEventId) return null;
+    if (isSearchActive || !selectedEventId) return null;
     const idx = events.findIndex((e) => e.id === selectedEventId);
     if (idx === -1 || idx + 1 >= events.length) return null;
     return events[idx + 1] ?? null;
-  }, [events, selectedEventId]);
+  }, [events, selectedEventId, isSearchActive]);
 
-  // Load selected event full detail (with cache)
-  useEffect(() => {
-    if (!selectedEventId) {
-      setSelectedDetail(null);
-      setDetailError(null);
-      setLoadingDetail(false);
-      return;
-    }
+  const {
+    detail: selectedDetail,
+    setDetail: setSelectedDetail,
+    loading: loadingDetail,
+    error: detailError,
+  } = useEventDetail(selectedEventId, true, detailCacheRef, 'Unable to fetch event.');
 
-    const cached = detailCacheRef.current.get(selectedEventId);
-    if (cached) {
-      setSelectedDetail(cached);
-      setDetailError(null);
-      setLoadingDetail(false);
-      return;
-    }
-
-    let cancelled = false;
-    setLoadingDetail(true);
-    setDetailError(null);
-
-    getEvent(selectedEventId)
-      .then((detail) => {
-        detailCacheRef.current.set(detail.id, detail);
-        if (!cancelled) setSelectedDetail(detail);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setSelectedDetail(null);
-          setDetailError(err instanceof Error ? err.message : 'Unable to fetch event.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetail(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedEventId]);
-
-  // Load previous event detail when Diff tab is active
-  useEffect(() => {
-    if (activeTab !== 'diff' || !previousSummary) {
-      setPreviousDetail(null);
-      setPrevError(null);
-      setLoadingPrev(false);
-      return;
-    }
-
-    const cached = detailCacheRef.current.get(previousSummary.id);
-    if (cached) {
-      setPreviousDetail(cached);
-      setPrevError(null);
-      setLoadingPrev(false);
-      return;
-    }
-
-    let cancelled = false;
-    setLoadingPrev(true);
-    setPrevError(null);
-
-    getEvent(previousSummary.id)
-      .then((detail) => {
-        detailCacheRef.current.set(detail.id, detail);
-        if (!cancelled) setPreviousDetail(detail);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPreviousDetail(null);
-          setPrevError(err instanceof Error ? err.message : 'Unable to fetch previous event.');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingPrev(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, previousSummary]);
+  const {
+    detail: previousDetail,
+    setDetail: setPreviousDetail,
+    loading: loadingPrev,
+    error: prevError,
+  } = useEventDetail(
+    previousSummary?.id ?? null,
+    activeTab === 'diff',
+    detailCacheRef,
+    'Unable to fetch previous event.',
+  );
 
   async function handleSimulate() {
     if (!session?.id) return;
@@ -358,6 +371,7 @@ export default function HomePage() {
     try {
       await clearSessionEvents(session.id);
       detailCacheRef.current.clear();
+      seenEventIdsRef.current.clear();
       setEvents([]);
       setTotalEvents(0);
       setHasMore(false);
@@ -378,6 +392,7 @@ export default function HomePage() {
     try {
       await deleteEvent(idToDelete);
       detailCacheRef.current.delete(idToDelete);
+      seenEventIdsRef.current.delete(idToDelete);
       const idx = events.findIndex((e) => e.id === idToDelete);
       const nextList = events.filter((e) => e.id !== idToDelete);
       const nextSelected =
@@ -395,6 +410,7 @@ export default function HomePage() {
   async function handleCreateNewSession() {
     const created = await createSession();
     detailCacheRef.current.clear();
+    seenEventIdsRef.current.clear();
     persistSessionId(created.id);
     setEvents([]);
     setTotalEvents(0);
@@ -446,6 +462,7 @@ export default function HomePage() {
           onTabChange={setActiveTab}
           previousEvent={previousDetail}
           hasPreviousEvent={previousSummary !== null}
+          diffDisabledByFilter={isSearchActive}
           loadingPrevious={loadingPrev}
           previousError={prevError}
           onCopyCurlFailed={showNotice}
@@ -463,12 +480,13 @@ export default function HomePage() {
 
       <footer className="h-7 px-3 bg-[#0c0c0f] border-t border-zinc-800 flex items-center justify-between font-mono text-[11px] text-zinc-500 select-none">
         <div className="flex items-center gap-4">
-          <span>Auto-purge: 24h</span>
+          <span>Auto-purge: {retentionHours}h</span>
           <span className="tabular-nums">
             {totalEvents} {totalEvents === 1 ? 'event' : 'events'}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-4">
+          <span>Worker: {purgeWorkerStatus}</span>
           <span>SSE: {sseStatus}</span>
         </div>
       </footer>

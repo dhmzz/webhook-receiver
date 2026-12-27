@@ -60,6 +60,12 @@ export interface UpdateSessionPayload {
   signatureAlgo?: SignatureAlgo;
 }
 
+export interface HealthResponse {
+  status: string;
+  retentionHours?: number;
+  purgeWorker?: string;
+}
+
 export const REDACTED_HEADERS = new Set([
   'authorization',
   'cookie',
@@ -105,6 +111,10 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await res.json()) as T;
+}
+
+export async function getHealth(): Promise<HealthResponse> {
+  return requestJson<HealthResponse>('/health');
 }
 
 export async function createSession(

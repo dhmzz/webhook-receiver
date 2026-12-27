@@ -36,7 +36,11 @@ describe('M1 — SQLite WAL & raw-first ingestion', () => {
   it('responds ok on GET /health', async () => {
     const res = await ctx.app.inject({ method: 'GET', url: '/health' });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ status: 'ok' });
+    expect(res.json()).toEqual({
+      status: 'ok',
+      retentionHours: 24,
+      purgeWorker: 'active',
+    });
   });
 
   it('accepts valid JSON, auto-creates session, and stores raw bytes intact', async () => {

@@ -8,6 +8,7 @@ interface DiffViewerProps {
   currentEvent: EventDetail;
   previousEvent: EventDetail | null;
   hasPreviousEvent: boolean;
+  diffDisabledByFilter?: boolean;
   loadingPrevious: boolean;
   error: string | null;
 }
@@ -16,6 +17,7 @@ export function DiffViewer({
   currentEvent,
   previousEvent,
   hasPreviousEvent,
+  diffDisabledByFilter = false,
   loadingPrevious,
   error,
 }: DiffViewerProps) {
@@ -52,6 +54,14 @@ export function DiffViewer({
       removals,
     };
   }, [currentEvent, previousEvent]);
+
+  if (diffDisabledByFilter) {
+    return (
+      <div className="p-6 font-mono text-xs text-zinc-500">
+        Clear the search filter to compare against the immediately older event in this session.
+      </div>
+    );
+  }
 
   if (!hasPreviousEvent) {
     return (
