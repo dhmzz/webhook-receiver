@@ -1,0 +1,25 @@
+{
+  "name": "webhook-catcher",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:api": "npm run dev --workspace=@wh/api",
+    "dev:web": "npm run dev --workspace=@wh/web",
+    "build": "npm run build --workspace=@wh/api && npm run build --workspace=@wh/web",
+    "build:api": "npm run build --workspace=@wh/api",
+    "build:web": "npm run build --workspace=@wh/web",
+    "typecheck": "npm run typecheck --workspace=@wh/api && npm run typecheck --workspace=@wh/web",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}
