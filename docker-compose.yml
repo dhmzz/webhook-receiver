@@ -1,0 +1,57 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-4000}:4000"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4000
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:4000}
+      SQLITE_PATH: /app/data/webhook.sqlite
+      RETENTION_HOURS: ${RETENTION_HOURS:-24}
+      INACTIVE_SESSION_HOURS: ${INACTIVE_SESSION_HOURS:-168}
+      PURGE_INTERVAL_MINUTES: ${PURGE_INTERVAL_MINUTES:-15}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-1048576}
+      REPLAY_TIMEOUT_MS: ${REPLAY_TIMEOUT_MS:-8000}
+      ALLOW_PRIVATE_REPLAY: ${ALLOW_PRIVATE_REPLAY:-false}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-0}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
+    volumes:
+      - webhook_data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://localhost:4000}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HOSTNAME: 0.0.0.0
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  webhook_data:
